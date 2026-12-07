@@ -136,6 +136,31 @@ Worker.prototype.getClient = async function () {
 };
 
 /*
+  Drive's name search (files.list with name = '...') is eventually consistent:
+  for a while after a rename, searching the new name can come back empty.
+  Renaming a file twice in quick succession (x.csv -> x.e9ingesting.csv ->
+  x.e9complete.csv) then fails with "No file named x.e9ingesting.csv".
+  Names this process just wrote are remembered here, by folder, with their
+  file id; a lookup that the search misses checks the id directly (files.get
+  is strongly consistent). Module level, because a new worker is created
+  for each file operation.
+*/
+const RECENT_NAME_TTL_MS = 30 * 60 * 1000;
+const recentNames = new Map();
+const recentKey = (folderId, file) => `${folderId}/${file}`;
+function rememberName(folderId, file, id) {
+    if (!folderId || !file || !id) return;
+    recentNames.set(recentKey(folderId, file), { id, at: Date.now() });
+    if (recentNames.size > 5000) {
+        const cutoff = Date.now() - RECENT_NAME_TTL_MS;
+        for (const [k, v] of recentNames) if (v.at < cutoff) recentNames.delete(k);
+    }
+}
+function forgetName(folderId, file) {
+    recentNames.delete(recentKey(folderId, file));
+}
+
+/*
   Resolve a filename inside a folder to its Drive file id.
   Returns the first non-trashed match, or null if none is found.
 */
@@ -152,11 +177,41 @@ Worker.prototype.findFileId = async function ({ folderId, file }) {
         includeItemsFromAllDrives: true
     });
     const files = resp.data?.files || [];
-    if (files.length === 0) return null;
+    if (files.length === 0) return this._findRecentFile({ folderId, file });
     if (files.length > 1) {
         debug(`Warning: multiple files named ${file} found in folder ${folderId}; using the first`);
     }
     return files[0];
+};
+
+/*
+  Fallback for findFileId when the name search misses: a name this process
+  just wrote, confirmed by id (still that name, in that folder, not trashed).
+*/
+Worker.prototype._findRecentFile = async function ({ folderId, file }) {
+    const key = recentKey(folderId, file);
+    const hit = recentNames.get(key);
+    if (!hit) return null;
+    if (Date.now() - hit.at > RECENT_NAME_TTL_MS) {
+        recentNames.delete(key);
+        return null;
+    }
+    const drive = await this.getClient();
+    try {
+        const { data } = await drive.files.get({
+            fileId: hit.id,
+            fields: 'id, name, mimeType, size, modifiedTime, createdTime, parents, trashed'
+        });
+        if (data && !data.trashed && data.name === file && (data.parents || []).includes(folderId)) {
+            debug(`Name search missed ${file} in folder ${folderId}; found recently written id=${hit.id}`);
+            const { parents, trashed, ...rest } = data;
+            return rest;
+        }
+    } catch (e) {
+        debug(`Recent id lookup failed for ${file} (id=${hit.id}): ${e.message}`);
+    }
+    recentNames.delete(key);
+    return null;
 };
 
 /*
@@ -406,6 +461,7 @@ Worker.prototype.remove = async function ({ filename }) {
         return { removed: filename };
     }
     await drive.files.delete({ fileId: match.id });
+    forgetName(folderId, file);
     return { removed: filename };
 };
 Worker.prototype.remove.metadata = {
@@ -439,6 +495,7 @@ Worker.prototype.copy = async function ({ filename, target }) {
         },
         fields: 'id, name, parents, size, modifiedTime'
     });
+    rememberName(dstFolderId, dstFile, resp.data?.id);
     return resp.data;
 };
 Worker.prototype.copy.metadata = {
@@ -474,6 +531,8 @@ Worker.prototype.move = async function ({ filename, target }) {
             requestBody: { name: dstFile },
             fields: 'id, name, parents, size, modifiedTime'
         });
+        forgetName(srcFolderId, srcFile);
+        rememberName(dstFolderId, dstFile, match.id);
         return { filename: target, ...resp.data };
     }
     const resp = await drive.files.update({
@@ -483,6 +542,8 @@ Worker.prototype.move = async function ({ filename, target }) {
         requestBody: { name: dstFile },
         fields: 'id, name, parents, size, modifiedTime'
     });
+    forgetName(srcFolderId, srcFile);
+    rememberName(dstFolderId, dstFile, match.id);
     return { filename: target, ...resp.data };
 };
 Worker.prototype.move.metadata = {
